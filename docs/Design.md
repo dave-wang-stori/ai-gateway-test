@@ -138,7 +138,7 @@ flowchart LR
   - `evaluate_rate(tool, env, payload)`：限流（Redis ZSET 滑动窗口，失败回退线程内存窗口）
   - `evaluate_content(tool, env, payload)`：内容审查、风险等级、是否需要人工确认
 - 边界：**不做上游网络调用**；与目录解耦（仅按 `tool_name` 路由）。
-- 强制约束：未注册 Action 的工具默认 deny（`no action registered for tool`）。
+- 未注册 Action 的工具：**内容评估默认放行**（由 RBAC 兜底），**限流走 `ToolRatePolicy.rate_limit_per_minute = 60` 基类默认**（`tool_policy._default_rate_limiter` 维护 per-tool 单例窗口）。新增上游 tool 可不写 `*_actions/*.py`，只需配置 RBAC 即可上线。
 
 ### 3.4 工具目录与上游执行（Catalog + Upstream）
 
@@ -441,12 +441,13 @@ sequenceDiagram
 
 ### 7.3 限流与内容判定
 
-| 入口 | 内部 |
-|------|------|
-| `evaluate_rate(tool, env, payload)` | 调用对应 Action 的 `evaluate_rate_limit`：默认 `rate_limit_per_minute` 滑动窗口（Redis ZSET，回退内存 `deque`） |
-| `evaluate_content(tool, env, payload)` | 调用 Action 的 `evaluate_content`，返回 `Decision`（`allow / deny_reasons / require_confirmation / confirmation_reasons / risk_level`） |
+| 入口 | 有 Action | 无 Action（默认策略） |
+|------|-----------|----------------------|
+| `evaluate_rate(tool, env, payload)` | 调用 Action 的 `evaluate_rate_limit`：按 `rate_limit_per_minute` 走 Redis ZSET 滑动窗口，失败回退线程内存窗口 | `tool_policy._default_rate_limiter(tool)` 返回 per-tool `ToolRatePolicy` 单例，按基类默认 `rate_limit_per_minute=60` 限流；Redis key 仍为 `mcp:rl:<tool>` |
+| `evaluate_content(tool, env, payload)` | 调用 Action 的 `evaluate_content`，返回 `Decision`（`allow / deny_reasons / require_confirmation / confirmation_reasons / risk_level`） | 直接返回 `Decision(allow=True)`（**不做内容审查**） |
 
-> 找不到注册 Action 时**默认 deny**（`no action registered for tool`），保护下游。
+> 安全边界：**RBAC 仍默认 deny**，未在 `rbac_policy_rules` 出现的角色/工具不会调通；未注册 Action 仅代表「不做专有内容审查 + 走默认 60 rpm」。
+> 子类显式 `rate_limit_per_minute = 0` 表示「不限流」（保留显式关闭能力，不会被基类默认覆盖）。
 
 ### 7.4 当前实现一览
 
@@ -715,9 +716,9 @@ curl -sS -X POST http://gateway/mcp/rpc \
 
 预期：返回 `archery.<tool>` 列表，`inputSchema` 与上游一致。
 
-**Step 4. 为每个工具补 Action 策略**（详见 §10）
+**Step 4. 为每个工具补 Action 策略（可选）**（详见 §10）
 
-- 没有 Action 的工具会被默认 deny
+- 没有 Action 的工具：**内容评估默认放行**、限流走基类默认 60/min；如需自定义内容审查或非默认 rpm，再补 `*_actions/*.py`
 
 **Step 5. RBAC 授权**
 
@@ -955,15 +956,15 @@ class Settings(BaseSettings):
 
 - [ ] `audit_logs.request_body` 中敏感字段已 `***REDACTED***`
 - [ ] 上游 headers 在日志中已 mask（`Authorization` 仅显示前后 4 位）
-- [ ] 无 Action 的工具被默认 deny
-- [ ] RBAC 最小授权，未在 `rbac_policy_rules` 出现的角色/工具默认 deny
+- [ ] 无 Action 的工具：内容评估放行；限流走基类默认 60 rpm（可通过 `_default_rate_limiter` per-tool 单例验证）
+- [ ] RBAC 最小授权，未在 `rbac_policy_rules` 出现的角色/工具默认 deny（**RBAC 是无 Action 场景的硬闸门**）
 
 ---
 
 ## 13. 常见问题（FAQ）
 
-**Q1：`tools/list` 返回了某工具，但调用一直 `no action registered for tool`?**
-A：网关默认拒绝所有未注册策略的工具。请按 §10 在 `app/adapters/<system>_actions/` 下增加对应 Action 文件并重启。
+**Q1：`tools/list` 返回了某工具，未在 `*_actions/` 写 Action 文件，能调通吗？**
+A：可以。未注册 Action 的 tool 走默认策略：内容评估放行 + 默认 60 rpm 限流；只要 `rbac_policy_rules` 给了对应 role/tool 的授权即可调用。若需自定义内容审查或不同 rpm，再按 §10 在 `app/adapters/<system>_actions/` 下增加 Action 文件并重启。
 
 **Q2：上游传输是 SSE 但被识别成 HTTP？**
 A：把 `mcp_servers.mcp_transport` 显式改成 `sse`（或确保 URL 以 `/sse` 结尾）。
